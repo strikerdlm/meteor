@@ -13,15 +13,17 @@ It does NOT replace the headless scheduler. Keep running
 
 from __future__ import annotations
 
+from collections import Counter
 import logging
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
+import pandas as pd
 import streamlit as st
 
 from meteor_auto.config import Config, load_config
-from meteor_auto.predict import ObserverQTH, find_passes
+from meteor_auto.predict import ObserverQTH, PassEvent, find_passes
 from meteor_auto.tle import (
     fetch_tles,
     parse_tles,
@@ -29,6 +31,9 @@ from meteor_auto.tle import (
 )
 from meteor_auto.scheduler import PassScheduler
 from meteor_auto.utils import ensure_dir, setup_logging, load_dotenv_if_present
+
+
+logger = logging.getLogger(__name__)
 
 
 # ---------- Helpers ----------
@@ -88,16 +93,43 @@ def write_config_yaml(path: Path, data: Dict[str, Any]) -> None:
 
 
 def tail_text_file(path: Path, max_bytes: int = 20000) -> str:
+    """Return the trailing portion of a log file for display.
+
+    Parameters
+    ----------
+    path:
+        Path to the log file.
+    max_bytes:
+        Maximum bytes to read from the end of the file. Must be positive.
+
+    Returns
+    -------
+    str
+        Tail of the file decoded as UTF-8 (falls back to Latin-1) or a
+        placeholder if the file cannot be read.
+
+    Raises
+    ------
+    ValueError
+        If ``max_bytes`` is not positive.
+    """
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
     if not path.exists():
         return "(log file not found)"
-    size = path.stat().st_size
-    with path.open("rb") as f:
-        if size > max_bytes:
-            f.seek(-max_bytes, 2)
-        data = f.read()
+    try:
+        size = path.stat().st_size
+        start = 0 if size <= max_bytes else max(size - max_bytes, 0)
+        with path.open("rb") as f:
+            if start:
+                f.seek(start)
+            data = f.read()
+    except OSError as exc:
+        logger.warning("Unable to read log file %s: %s", path, exc)
+        return "(failed to read log file)"
     try:
         return data.decode("utf-8", errors="replace")
-    except Exception:
+    except UnicodeDecodeError:
         return data.decode("latin-1", errors="replace")
 
 
@@ -337,6 +369,11 @@ with tab_cfg:
 
 with tab_pass:
     st.subheader(":material/auto_awesome_motion: Pass prediction")
+    if "pass_results" not in st.session_state:
+        st.session_state["pass_results"] = None
+    if "pass_meta" not in st.session_state:
+        st.session_state["pass_meta"] = {}
+
     antenna = st.segmented_control(
         "Antenna profile",
         options=[
@@ -375,7 +412,6 @@ with tab_pass:
             - HRPT needs an L-band dish/helix; dipole is for 137 MHz LRPT/APT.
             """
         )
-    # Map antenna to bands and recommended min elevation
     ant_to_band = {
         "Dipole 137 MHz": "lrpt",
         "L-band HRPT (dish)": "hrpt",
@@ -384,7 +420,6 @@ with tab_pass:
         "Dipole 137 MHz": 15.0,
         "L-band HRPT (dish)": 25.0,
     }
-    # Target set control (disabled when derived from antenna)
     band_choice = st.segmented_control(
         "Target set",
         options=["LRPT", "HRPT", "All"],
@@ -402,7 +437,6 @@ with tab_pass:
         min_value=1,
         max_value=168,
     )
-    # Recommend higher min elevation for HRPT dish
     rec_min = ant_to_min.get(antenna, float(cfg.min_elevation_deg))
     min_elev_override = st.number_input(
         "Min elevation (deg)",
@@ -432,11 +466,12 @@ with tab_pass:
             help="Example: -5 for Eastern Standard Time (EST).",
         )
 
-    if st.button(
+    find_passes_clicked = st.button(
         "Find passes",
         icon=":material/satellite_alt:",
         type="primary",
-    ):
+    )
+    if find_passes_clicked:
         cache_dir = Path(cfg.paths.cache_dir)
         ensure_dir(cache_dir)
         with st.status(
@@ -449,15 +484,23 @@ with tab_pass:
             triples = parse_tles(text)
             st.write("Selecting targets...")
             bands_map = {"LRPT": "lrpt", "HRPT": "hrpt", "All": "all"}
-            # Derive from antenna unless Custom
             if antenna != "Custom":
                 bands = ant_to_band.get(antenna, "lrpt")
             else:
                 bands = bands_map[band_choice or "LRPT"]
             targets = select_targets(triples, bands=bands)
             st.write(f"Targets selected: {len(targets)} (bands='{bands}')")
+            meta_payload: Dict[str, Any] = {
+                "bands": bands,
+                "hours": int(hours_override),
+                "min_elev": float(min_elev_override),
+                "target_count": len(targets),
+                "computed_at": datetime.now(timezone.utc).isoformat(),
+            }
             if not targets:
                 st.warning("No matching targets found in TLE set.")
+                st.session_state["pass_results"] = []
+                st.session_state["pass_meta"] = meta_payload
                 status.update(
                     label="Done",
                     state="complete",
@@ -476,6 +519,8 @@ with tab_pass:
                     int(hours_override),
                     float(min_elev_override),
                 )
+                st.session_state["pass_results"] = passes
+                st.session_state["pass_meta"] = meta_payload
                 msg = (
                     f"Passes found: {len(passes)} "
                     f"(min_el={float(min_elev_override)}, "
@@ -484,114 +529,226 @@ with tab_pass:
                 st.write(msg)
                 if not passes:
                     st.info("No passes within lookahead window.")
-                else:
-                    rows: List[Dict[str, Any]] = []
-                    for p in passes:
-                        rows.append({
-                            "satellite": p.satellite_name,
-                            "aos": format_time_for_display(
-                                p.aos, show_local_time, int(local_utc_offset)
-                            ),
-                            "tca": format_time_for_display(
-                                p.tca, show_local_time, int(local_utc_offset)
-                            ),
-                            "los": format_time_for_display(
-                                p.los, show_local_time, int(local_utc_offset)
-                            ),
-                            "max_el_deg": round(p.max_elevation_deg, 1),
-                            "quality": classify_pass_quality(
-                                p.max_elevation_deg
-                            ),
-                            "duration_s": p.duration_sec,
-                        })
-
-                    if not show_local_time:
-                        tz_label = "UTC"
-                    else:
-                        tz_label = f"UTC{int(local_utc_offset):+d}"
-                    with st.popover(
-                        ":material/help: What do these columns mean?",
-                        use_container_width=True,
-                    ):
-                        st.markdown(
-                            f"""
-                            - **AOS**: start time when the satellite rises
-                              above your horizon ({tz_label}).
-                            - **TCA**: midpoint of the pass at the highest
-                              elevation ({tz_label}).
-                            - **LOS**: end time when the satellite sets
-                              below the horizon ({tz_label}).
-                            - **Max elevation (°)**: highest elevation;
-                              higher is usually stronger.
-                            - **Quality**: quick rule-of-thumb from
-                              max elevation.
-                            - **Duration (s)**: total time above horizon.
-                            """
-                        )
-
-                    st.dataframe(
-                        rows,
-                        use_container_width=True,
-                        hide_index=True,
-                        column_config={
-                            "satellite": st.column_config.TextColumn(
-                                "Satellite",
-                                help="Spacecraft name",
-                            ),
-                            "aos": st.column_config.TextColumn(
-                                f"AOS start ({tz_label})",
-                            ),
-                            "tca": st.column_config.TextColumn(
-                                f"TCA peak ({tz_label})",
-                            ),
-                            "los": st.column_config.TextColumn(
-                                f"LOS end ({tz_label})",
-                            ),
-                            "max_el_deg": st.column_config.NumberColumn(
-                                "Max elevation (°)",
-                                format="%.1f",
-                            ),
-                            "quality": st.column_config.TextColumn(
-                                "Quality",
-                            ),
-                            "duration_s": st.column_config.NumberColumn(
-                                "Duration (s)",
-                                format="%d",
-                            ),
-                        },
-                    )
-
-                    if st.button(
-                        "Dry-run schedule these passes",
-                        icon=":material/play_circle:",
-                    ):
-                        with st.status(
-                            "Planning schedule (dry-run)...",
-                            expanded=True,
-                        ) as sched_status:
-                            scheduler = PassScheduler(cfg)
-                            try:
-                                scheduler.schedule_passes(passes, dry_run=True)
-                                st.success(
-                                    "Dry-run complete. See logs for details."
-                                )
-                                sched_status.update(
-                                    label="Dry-run complete",
-                                    state="complete",
-                                    expanded=False,
-                                )
-                            except Exception as e:
-                                st.error(f"Dry-run failed: {e}")
-                                sched_status.update(
-                                    label="Dry-run failed",
-                                    state="error",
-                                    expanded=True,
-                                )
                 status.update(
                     label="Pass search complete",
                     state="complete",
                     expanded=False,
                 )
+
+    cached_passes: Optional[List[PassEvent]] = st.session_state.get("pass_results")
+    pass_meta: Dict[str, Any] = st.session_state.get("pass_meta", {})
+    if cached_passes is None:
+        st.info("Run a pass search to populate this view.")
+    else:
+        meta_caption_parts: List[str] = []
+        if "target_count" in pass_meta:
+            meta_caption_parts.append(f"Targets inspected: {pass_meta['target_count']}")
+        if "hours" in pass_meta:
+            meta_caption_parts.append(f"Lookahead: {pass_meta['hours']} h")
+        if "min_elev" in pass_meta:
+            meta_caption_parts.append(f"Min elevation: {pass_meta['min_elev']}°")
+        if "bands" in pass_meta:
+            meta_caption_parts.append(f"Bands: {pass_meta['bands']}")
+        if "computed_at" in pass_meta:
+            meta_caption_parts.append(f"Computed {pass_meta['computed_at']} UTC")
+        if meta_caption_parts:
+            st.caption(" | ".join(meta_caption_parts))
+
+        if not cached_passes:
+            st.warning(
+                "No passes found in the last search. Increase lookahead hours "
+                "or lower the minimum elevation."
+            )
+        else:
+            min_display_default = float(pass_meta.get("min_elev", min_elev_override))
+            min_display_default = min(90.0, max(0.0, min_display_default))
+            display_min_el = st.slider(
+                "Minimum max elevation to display (°)",
+                min_value=0.0,
+                max_value=90.0,
+                value=min_display_default,
+                step=1.0,
+                help="Filter the table without recomputing passes.",
+            )
+            filtered_passes = [
+                p for p in cached_passes if p.max_elevation_deg >= display_min_el
+            ]
+            if not filtered_passes:
+                st.warning("No passes meet the current display filter.")
+            else:
+                summary_cols = st.columns(3)
+                summary_cols[0].metric(
+                    "Passes shown",
+                    len(filtered_passes),
+                    help="Count after applying the display filter.",
+                )
+                next_pass = min(filtered_passes, key=lambda p: p.aos)
+                summary_cols[1].metric(
+                    "Next AOS",
+                    format_time_for_display(
+                        next_pass.aos,
+                        show_local_time,
+                        int(local_utc_offset),
+                    ),
+                    help=next_pass.satellite_name,
+                )
+                strongest_pass = max(
+                    filtered_passes,
+                    key=lambda p: p.max_elevation_deg,
+                )
+                summary_cols[2].metric(
+                    "Peak elevation",
+                    f"{strongest_pass.max_elevation_deg:.1f}°",
+                    help=strongest_pass.satellite_name,
+                )
+
+                rows: List[Dict[str, Any]] = []
+                for pass_event in filtered_passes:
+                    rows.append({
+                        "satellite": pass_event.satellite_name,
+                        "aos": format_time_for_display(
+                            pass_event.aos,
+                            show_local_time,
+                            int(local_utc_offset),
+                        ),
+                        "tca": format_time_for_display(
+                            pass_event.tca,
+                            show_local_time,
+                            int(local_utc_offset),
+                        ),
+                        "los": format_time_for_display(
+                            pass_event.los,
+                            show_local_time,
+                            int(local_utc_offset),
+                        ),
+                        "max_el_deg": round(pass_event.max_elevation_deg, 1),
+                        "quality": classify_pass_quality(
+                            pass_event.max_elevation_deg
+                        ),
+                        "duration_s": pass_event.duration_sec,
+                    })
+
+                tz_label = "UTC" if not show_local_time else f"UTC{int(local_utc_offset):+d}"
+                with st.popover(
+                    ":material/help: What do these columns mean?",
+                    use_container_width=True,
+                ):
+                    st.markdown(
+                        f"""
+                        - **AOS**: start time when the satellite rises
+                          above your horizon ({tz_label}).
+                        - **TCA**: midpoint of the pass at the highest
+                          elevation ({tz_label}).
+                        - **LOS**: end time when the satellite sets
+                          below the horizon ({tz_label}).
+                        - **Max elevation (°)**: highest elevation;
+                          higher is usually stronger.
+                        - **Quality**: quick rule-of-thumb from
+                          max elevation.
+                        - **Duration (s)**: total time above horizon.
+                        """
+                    )
+
+                st.dataframe(
+                    rows,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "satellite": st.column_config.TextColumn(
+                            "Satellite",
+                            help="Spacecraft name",
+                        ),
+                        "aos": st.column_config.TextColumn(
+                            f"AOS start ({tz_label})",
+                        ),
+                        "tca": st.column_config.TextColumn(
+                            f"TCA peak ({tz_label})",
+                        ),
+                        "los": st.column_config.TextColumn(
+                            f"LOS end ({tz_label})",
+                        ),
+                        "max_el_deg": st.column_config.NumberColumn(
+                            "Max elevation (°)",
+                            format="%.1f",
+                        ),
+                        "quality": st.column_config.TextColumn(
+                            "Quality",
+                        ),
+                        "duration_s": st.column_config.NumberColumn(
+                            "Duration (s)",
+                            format="%d",
+                        ),
+                    },
+                )
+
+                download_bytes = (
+                    pd.DataFrame(rows).to_csv(index=False).encode("utf-8")
+                )
+                st.download_button(
+                    "Download passes as CSV",
+                    download_bytes,
+                    file_name="meteor_passes.csv",
+                    mime="text/csv",
+                    icon=":material/download:",
+                    use_container_width=True,
+                )
+
+                quality_order = [
+                    "🟢 Excellent",
+                    "🟩 Good",
+                    "🟨 Fair",
+                    "🟠 Low",
+                ]
+                quality_counts = Counter(row["quality"] for row in rows)
+                chart_rows = [
+                    {"Quality": label, "Passes": quality_counts[label]}
+                    for label in quality_order
+                    if quality_counts.get(label, 0) > 0
+                ]
+                if chart_rows:
+                    chart_df = pd.DataFrame(chart_rows).set_index("Quality")
+                    st.bar_chart(chart_df, use_container_width=True)
+
+                if st.button(
+                    "Dry-run schedule filtered passes",
+                    icon=":material/play_circle:",
+                    key="dry_run_passes",
+                ):
+                    with st.status(
+                        "Planning schedule (dry-run)...",
+                        expanded=True,
+                    ) as sched_status:
+                        scheduler = PassScheduler(cfg)
+                        try:
+                            scheduler.schedule_passes(
+                                filtered_passes,
+                                dry_run=True,
+                            )
+                            st.success(
+                                "Dry-run complete. See logs for details."
+                            )
+                            sched_status.update(
+                                label="Dry-run complete",
+                                state="complete",
+                                expanded=False,
+                            )
+                        except Exception as e:
+                            st.error(f"Dry-run failed: {e}")
+                            sched_status.update(
+                                label="Dry-run failed",
+                                state="error",
+                                expanded=True,
+                            )
+
+    if cached_passes is not None and st.button(
+        "Clear saved pass results",
+        icon=":material/delete:",
+        type="secondary",
+        key="clear_pass_state",
+    ):
+        st.session_state["pass_results"] = None
+        st.session_state["pass_meta"] = {}
+        st.rerun()
 
 with tab_logs:
     st.subheader(":material/receipt_long: Logs")
