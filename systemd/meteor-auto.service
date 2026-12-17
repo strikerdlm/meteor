@@ -1,19 +1,22 @@
 [Unit]
-Description=meteor-auto scheduler for METEOR-M LRPT (SatDump)
+Description=Meteor automatic weather satellite receiver
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-Environment=PYTHONUNBUFFERED=1
-ExecStart=/usr/bin/env meteor-auto --config /etc/meteor-auto/config.yaml --lookahead 24 --min-elev 20
+User=meteor
+Group=meteor
+StateDirectory=meteor-auto
 WorkingDirectory=/var/lib/meteor-auto
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=/var/lib/meteor-auto
+ExecStart=/opt/meteor/.venv/bin/meteor-auto --config /etc/meteor-auto/config.yaml run
 Restart=on-failure
-RestartSec=5s
-
-# Optional: specify user/group
-# User=meteor
-# Group=meteor
+RestartSec=15
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

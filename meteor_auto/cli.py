@@ -1,164 +1,135 @@
 import argparse
-import sys
+import json
+import logging
+import shutil
+import signal
 from pathlib import Path
-from typing import Optional
+from threading import Event
+from uuid import uuid4
+
+import uvicorn
+import yaml
+from dotenv import load_dotenv
 
 from . import __version__
+from .api import create_app
 from .config import Config, load_config
-from .utils import ensure_dir, setup_logging, load_dotenv_if_present
-from .tle import fetch_tles, parse_tles, select_meteor_targets
-from .predict import find_passes, ObserverQTH
-from .scheduler import PassScheduler
+from .frames import inspect_cadu
+from .predict import find_passes
+from .runner import Decode, capture, command, decode, execute, recordings
+from .scheduler import Queue
+from .tle import catalog
+from .utils import setup_logging, utc_now
 
 
-def build_parser() -> argparse.ArgumentParser:
-	parser = argparse.ArgumentParser(
-		prog="meteor-auto",
-		description=(
-			"Predict METEOR-M passes and schedule SatDump captures."
-		),
-	)
-	parser.add_argument(
-		"--env",
-		type=str,
-		help="Path to a .env file to load (optional)",
-	)
-	parser.add_argument(
-		"--config",
-		type=str,
-		help="Path to config YAML/JSON file",
-	)
-	parser.add_argument(
-		"--lookahead",
-		type=int,
-		help="Lookahead window in hours",
-	)
-	parser.add_argument(
-		"--min-elev",
-		type=float,
-		help="Minimum elevation in degrees",
-	)
-	parser.add_argument(
-		"--version",
-		action="store_true",
-		help="Show version and exit",
-	)
-
-	subparsers = parser.add_subparsers(dest="command", required=False)
-
-	list_parser = subparsers.add_parser(
-		"list-passes", help="List predicted passes"
-	)
-	list_parser.add_argument(
-		"--hours",
-		type=int,
-		help="Override lookahead in hours",
-	)
-
-	run_parser = subparsers.add_parser(
-		"run", help="Run scheduler to capture passes (scheduling WIP)"
-	)
-	run_parser.add_argument(
-		"--dry-run",
-		action="store_true",
-		help="Plan without invoking SatDump",
-	)
-
-	return parser
+def build_parser():
+    parser = argparse.ArgumentParser(prog="meteor-auto")
+    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--env", default=".env")
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--lookahead", type=int)
+    parser.add_argument("--min-elev", type=float)
+    parser.add_argument("--horizon", type=float)
+    parser.add_argument("--band", choices=("lrpt", "hrpt", "all"))
+    sub = parser.add_subparsers(dest="command", required=True)
+    web = sub.add_parser("serve", help="Start the local console, API and reserved jobs")
+    web.add_argument("--port", type=int, default=8000)
+    listing = sub.add_parser("list-passes", help="Show upcoming contacts in UTC")
+    listing.add_argument("--hours", type=int)
+    listing.add_argument("--json", action="store_true")
+    run = sub.add_parser("run", help="Continuously schedule and capture upcoming passes")
+    run.add_argument("--dry-run", action="store_true")
+    offline = sub.add_parser("decode", help="Decode a local recording with SatDump")
+    offline.add_argument("file", type=Path)
+    offline.add_argument("--pipeline", default="meteor_m2-x_lrpt")
+    offline.add_argument("--samplerate", type=int, default=1024000)
+    offline.add_argument("--noaa", type=int, choices=(15, 18, 19))
+    offline.add_argument("--start-timestamp", type=int)
+    offline.add_argument("--dry-run", action="store_true")
+    inspect = sub.add_parser(
+        "inspect", help="Inspect aligned METEOR LRPT CADU counters without SatDump"
+    )
+    inspect.add_argument("file", type=Path)
+    return parser
 
 
-def _apply_cli_overrides(cfg: Config, args: argparse.Namespace) -> Config:
-	if getattr(args, "lookahead", None) is not None:
-		cfg.lookahead_hours = int(args.lookahead)
-	if getattr(args, "min_elev", None) is not None:
-		cfg.min_elevation_deg = float(args.min_elev)
-	return cfg
+def automate(cfg: Config):
+    queue = Queue(cfg)
+    with queue.workers() as stop:
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+        signal.signal(signal.SIGINT, lambda *_: stop.set())
+        while not stop.is_set():
+            try:
+                queue.replenish(utc_now())
+            except Exception:
+                logging.exception("Automatic forecast failed. Retrying in five minutes.")
+            stop.wait(300)
 
 
-def _list_passes(cfg: Config, hours_override: Optional[int]) -> int:
-	lookahead = int(hours_override) if hours_override else cfg.lookahead_hours
-	cache_dir = Path(cfg.paths.cache_dir)
-	ensure_dir(cache_dir)
-	text = fetch_tles(cache_dir)
-	triples = parse_tles(text)
-	targets = select_meteor_targets(triples)
-	if not targets:
-		print("No METEOR targets found in TLE set.")
-		return 1
-	qth = ObserverQTH(
-		latitude_deg=cfg.qth.latitude_deg,
-		longitude_deg=cfg.qth.longitude_deg,
-		altitude_m=cfg.qth.altitude_m,
-	)
-	passes = find_passes(targets, qth, lookahead, cfg.min_elevation_deg)
-	if not passes:
-		print("No passes within lookahead window.")
-		return 0
-	for p in passes:
-		print(
-			f"{p.satellite_name}: AOS {p.aos.isoformat()}  "
-			f"TCA {p.tca.isoformat()}  "
-			f"LOS {p.los.isoformat()}  "
-			f"max_el {p.max_elevation_deg:.1f}°  "
-			f"dur {p.duration_sec}s"
-		)
-	return 0
-
-
-def _run_scheduler(cfg: Config, dry_run: bool) -> int:
-	cache_dir = Path(cfg.paths.cache_dir)
-	ensure_dir(cache_dir)
-	text = fetch_tles(cache_dir)
-	triples = parse_tles(text)
-	targets = select_meteor_targets(triples)
-	if not targets:
-		print("No METEOR targets found in TLE set.")
-		return 1
-	qth = ObserverQTH(
-		latitude_deg=cfg.qth.latitude_deg,
-		longitude_deg=cfg.qth.longitude_deg,
-		altitude_m=cfg.qth.altitude_m,
-	)
-	passes = find_passes(targets, qth, cfg.lookahead_hours, cfg.min_elevation_deg)
-	if not passes:
-		print("No passes within lookahead window.")
-		return 0
-	
-	scheduler = PassScheduler(cfg)
-	scheduler.schedule_passes(passes, dry_run=dry_run)
-	return 0
-
-
-def main(argv: Optional[list[str]] = None) -> int:
-	argv = argv if argv is not None else sys.argv[1:]
-	parser = build_parser()
-	args = parser.parse_args(argv)
-
-	if args.version:
-		print(__version__)
-		return 0
-
-	# Load dotenv first so env overrides can apply to config
-	if getattr(args, "env", None):
-		load_dotenv_if_present(args.env)
-	else:
-		load_dotenv_if_present()
-
-	cfg = load_config(args.config)
-	cfg = _apply_cli_overrides(cfg, args)
-
-	# Ensure directories and logging are ready
-	ensure_dir(Path(cfg.paths.logs_dir))
-	setup_logging(Path(cfg.paths.logs_dir))
-
-	if args.command == "list-passes":
-		return _list_passes(cfg, getattr(args, "hours", None))
-	elif args.command == "run":
-		return _run_scheduler(cfg, getattr(args, "dry_run", False))
-	else:
-		parser.print_help()
-		return 0
-
-
-if __name__ == "__main__":
-	sys.exit(main())
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    load_dotenv(args.env)
+    try:
+        if args.command == "inspect":
+            report = inspect_cadu(args.file)
+            print(json.dumps(report, indent=2))
+            return 0 if report["aligned"] else 1
+        cfg = load_config(args.config)
+        for field in ("lookahead", "min_elev", "horizon", "band"):
+            if getattr(args, field) is not None:
+                setattr(cfg, field, getattr(args, field))
+        if getattr(args, "hours", None) is not None:
+            cfg.lookahead = args.hours
+        setup_logging(cfg.paths.logs)
+        if args.command == "serve":
+            uvicorn.run(create_app(cfg), host="127.0.0.1", port=args.port, proxy_headers=False)
+            return 0
+        if args.command == "decode":
+            cfg.paths.recordings = args.file.parent
+            key = next((k for k, i in recordings(cfg).items() if i["name"] == args.file.name), None)
+            if not key:
+                raise ValueError("Missing, empty or unsupported recording")
+            work = decode(
+                cfg,
+                Decode(
+                    recording=key,
+                    pipeline=args.pipeline,
+                    samplerate=args.samplerate,
+                    noaa=args.noaa,
+                    start_timestamp=args.start_timestamp,
+                ),
+            )
+            if args.dry_run:
+                print(command(cfg, work, cfg.paths.outputs / "preview", utc_now()))
+                return 0
+            directory = "decode_" + uuid4().hex[:12]
+            status, message = execute(cfg, work, directory, Event())
+            print(status, message, cfg.paths.outputs / directory)
+            return 0 if status == "decoded" else 1
+        if args.command == "run" and not args.dry_run:
+            if not shutil.which(cfg.satdump.path):
+                raise ValueError("SatDump executable unavailable")
+            automate(cfg)
+            return 0
+        now = utc_now()
+        orbits = catalog(cfg.paths, now)
+        if orbits.warning:
+            logging.warning(orbits.warning)
+        passes = find_passes(cfg, orbits, cfg.plan(), now)
+        if getattr(args, "json", False):
+            print("[" + ",".join(p.model_dump_json() for p in passes) + "]")
+            return 0
+        if not passes:
+            print("No passes in the lookahead window.")
+        for p in passes:
+            print(
+                f"{p.satellite} AOS {p.aos:%Y-%m-%d %H:%M:%SZ} TCA {p.tca:%H:%M:%SZ} "
+                f"LOS {p.los:%H:%M:%SZ} max {p.elevation:.1f} deg {p.frequency / 1e6:.3f} MHz"
+            )
+            if args.command == "run":
+                work = capture(cfg, p, cfg.qth)
+                print("[DRY-RUN]", command(cfg, work, cfg.paths.outputs / p.id, now))
+        return 0
+    except (OSError, ValueError, TypeError, OverflowError, KeyError, yaml.YAMLError) as exc:
+        parser.error(str(exc))

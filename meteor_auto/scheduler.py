@@ -1,126 +1,216 @@
+"""Durable reservations shared by the CLI and the single local web worker."""
+
 from __future__ import annotations
 
 import logging
-import time
+import sqlite3
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
-from pathlib import Path
-from typing import List, Optional
+from threading import Event, Thread
+from uuid import uuid4
 
-from apscheduler.schedulers.blocking import BlockingScheduler
-from apscheduler.triggers.date import DateTrigger
+from filelock import FileLock, Timeout
 
 from .config import Config
-from .predict import PassEvent
-from .runner import SatDumpRunner
-from .utils import ensure_dir
+from .predict import PassEvent, find_passes
+from .runner import Work, capture, execute
+from .tle import catalog
+from .utils import utc_now
 
-logger = logging.getLogger(__name__)
+log = logging.getLogger(__name__)
 
 
-class PassScheduler:
-	def __init__(self, config: Config):
-		self.config = config
-		self.scheduler = BlockingScheduler()
-		self.runner = SatDumpRunner(config)
-		self.lock_file = Path(config.paths.cache_dir) / "capture.lock"
+class Conflict(ValueError):
+    pass
 
-	def _is_locked(self) -> bool:
-		"""Check if another capture is already running."""
-		if not self.lock_file.exists():
-			return False
-		try:
-			# Check if lock is stale (older than 4 hours)
-			age_hours = (time.time() - self.lock_file.stat().st_mtime) / 3600
-			if age_hours > 4:
-				logger.warning("Removing stale lock file (age: %.1f hours)", age_hours)
-				self.lock_file.unlink()
-				return False
-			return True
-		except Exception:
-			return False
 
-	def _acquire_lock(self) -> bool:
-		"""Acquire capture lock."""
-		if self._is_locked():
-			return False
-		try:
-			ensure_dir(self.lock_file.parent)
-			self.lock_file.write_text(str(datetime.now().isoformat()), encoding="utf-8")
-			return True
-		except Exception as e:
-			logger.error("Failed to acquire lock: %s", e)
-			return False
+class Queue:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        cfg.paths.cache.mkdir(parents=True, exist_ok=True)
+        with self.db() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY, kind TEXT, start REAL, end REAL, deadline REAL,
+                norad INTEGER, payload TEXT, status TEXT, message TEXT DEFAULT '')""")
+            db.execute("CREATE INDEX IF NOT EXISTS pending ON jobs(status,kind,start)")
 
-	def _release_lock(self) -> None:
-		"""Release capture lock."""
-		try:
-			if self.lock_file.exists():
-				self.lock_file.unlink()
-		except Exception as e:
-			logger.warning("Failed to release lock: %s", e)
+    @contextmanager
+    def db(self):
+        with (
+            closing(sqlite3.connect(self.cfg.paths.cache / "station.sqlite3", timeout=10)) as db,
+            db,
+        ):
+            db.row_factory = sqlite3.Row
+            yield db
 
-	def _schedule_capture(self, pass_event: PassEvent) -> None:
-		"""Schedule a single pass capture."""
-		# Add pre-start margin
-		start_time = pass_event.aos - timedelta(seconds=120)
-		
-		def capture_job():
-			if not self._acquire_lock():
-				logger.warning("Skipping %s - another capture is running", pass_event.satellite_name)
-				return
-			
-			try:
-				logger.info("Starting capture for %s", pass_event.satellite_name)
-				success = self.runner.capture_pass(pass_event)
-				if success:
-					logger.info("Capture completed successfully for %s", pass_event.satellite_name)
-				else:
-					logger.warning("Capture failed for %s", pass_event.satellite_name)
-			finally:
-				self._release_lock()
+    def reserve(self, work: Work) -> str:
+        kind = "capture" if work.pass_id else "decode"
+        key = work.start.strftime("%Y%m%d_%H%M%S_") + uuid4().hex[:12]
+        stop = work.los or work.end
+        with self.db() as db:
+            # Serialize the conflict check and insert, even across processes.
+            db.execute("BEGIN IMMEDIATE")
+            if stop <= utc_now():
+                raise Conflict("Window expired")
+            if (
+                kind == "capture"
+                and db.execute(
+                    """SELECT 1 FROM jobs WHERE kind='capture' AND status IN ('queued','running')
+                   AND start < ? AND end > ?""",
+                    (work.end.timestamp(), work.start.timestamp()),
+                ).fetchone()
+            ):
+                raise Conflict("Another reservation overlaps this window, including margins")
+            if kind == "decode" and any(
+                Work.model_validate_json(row[0]).recording == work.recording
+                for row in db.execute(
+                    "SELECT payload FROM jobs WHERE kind='decode' AND status IN ('queued','running')"
+                )
+            ):
+                raise Conflict("This recording is already queued")
+            db.execute(
+                """INSERT INTO jobs(id,kind,start,end,deadline,norad,payload,status)
+                          VALUES(?,?,?,?,?,?,?,'queued')""",
+                (
+                    key,
+                    kind,
+                    work.start.timestamp(),
+                    work.end.timestamp(),
+                    stop.timestamp(),
+                    work.norad,
+                    work.model_dump_json(),
+                ),
+            )
+        return key
 
-		self.scheduler.add_job(
-			capture_job,
-			trigger=DateTrigger(run_date=start_time),
-			id=f"capture_{pass_event.satellite_name}_{pass_event.aos.isoformat()}",
-			name=f"Capture {pass_event.satellite_name}",
-		)
-		logger.info("Scheduled %s for %s (AOS: %s)", 
-					pass_event.satellite_name, start_time.isoformat(), pass_event.aos.isoformat())
+    def cancel(self, key: str):
+        with self.db() as db:
+            if not db.execute(
+                "UPDATE jobs SET status='cancelled' WHERE id=? AND status='queued'", (key,)
+            ).rowcount:
+                raise Conflict("Only queued jobs can be cancelled")
 
-	def schedule_passes(self, passes: List[PassEvent], dry_run: bool = False) -> None:
-		"""Schedule all passes for capture."""
-		if not passes:
-			logger.info("No passes to schedule")
-			return
+    def list(self) -> list[dict]:
+        with self.db() as db:
+            rows = db.execute("""SELECT * FROM jobs WHERE status IN ('queued','running')
+                               ORDER BY start""").fetchall()
+            rows += db.execute("""SELECT * FROM jobs WHERE status NOT IN ('queued','running')
+                               ORDER BY start DESC LIMIT 100""").fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "kind": r["kind"],
+                    "status": r["status"],
+                    "message": r["message"],
+                    "work": Work.model_validate_json(r["payload"]),
+                }
+                for r in rows
+            ]
 
-		for pass_event in passes:
-			if dry_run:
-				logger.info("[DRY-RUN] Would schedule %s for %s", 
-						   pass_event.satellite_name, pass_event.aos.isoformat())
-			else:
-				self._schedule_capture(pass_event)
+    def claim(self, kind: str, now: datetime):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                """UPDATE jobs SET status='missed',message='Window expired'
+                       WHERE status='queued' AND deadline<=?""",
+                (now.timestamp(),),
+            )
+            row = db.execute(
+                """SELECT * FROM jobs WHERE status='queued' AND kind=? AND start<=?
+                            ORDER BY start LIMIT 1""",
+                (kind, now.timestamp()),
+            ).fetchone()
+            if row:
+                db.execute("UPDATE jobs SET status='running' WHERE id=?", (row["id"],))
+                return row["id"], Work.model_validate_json(row["payload"])
+        return None
 
-		if not dry_run:
-			logger.info("Scheduled %d passes. Starting scheduler...", len(passes))
-			try:
-				self.scheduler.start()
-			except KeyboardInterrupt:
-				logger.info("Scheduler interrupted by user")
-				self.scheduler.shutdown()
-			except Exception as e:
-				logger.error("Scheduler error: %s", e)
-				self.scheduler.shutdown()
-		else:
-			logger.info("[DRY-RUN] Would start scheduler for %d passes", len(passes))
+    def finish(self, key: str, status: str, message: str):
+        with self.db() as db:
+            db.execute("UPDATE jobs SET status=?,message=? WHERE id=?", (status, message, key))
+        log.info("%s %s: %s", key, status, message)
 
-	def list_scheduled_jobs(self) -> None:
-		"""List all scheduled jobs."""
-		jobs = self.scheduler.get_jobs()
-		if not jobs:
-			print("No jobs scheduled")
-			return
-		
-		print(f"Scheduled jobs ({len(jobs)}):")
-		for job in jobs:
-			print(f"  {job.name} - {job.next_run_time}")
+    def auto_work(self, p: PassEvent) -> Work:
+        if p.mode == "LRPT":
+            with self.db() as db:
+                history = db.execute(
+                    """SELECT status,payload FROM jobs WHERE norad=? AND
+                    status IN ('failed','decoded','frames') ORDER BY start DESC LIMIT 2""",
+                    (p.norad,),
+                ).fetchall()
+            # Try the alternate profile once, then return to primary.
+            if (
+                len(history) == 2
+                and all(row["status"] == "failed" for row in history)
+                and Work.model_validate_json(history[0]["payload"]).pipeline
+                == self.cfg.pipelines.primary
+            ):
+                return capture(self.cfg, p, self.cfg.qth, "alternate")
+        return capture(self.cfg, p, self.cfg.qth)
+
+    def worker(self, kind: str, stop: Event):
+        # The OS releases this lease after a crash. Only its new owner may mark
+        # abandoned jobs interrupted. Offline work never blocks the radio.
+        lease = FileLock(str(self.cfg.paths.cache / f"{kind}.lock"), timeout=0)
+        while not stop.is_set():
+            try:
+                with lease:
+                    with self.db() as db:
+                        db.execute(
+                            """UPDATE jobs SET status='interrupted',message='Worker restarted'
+                                      WHERE kind=? AND status='running'""",
+                            (kind,),
+                        )
+                    while not stop.is_set():
+                        job = self.claim(kind, utc_now())
+                        if not job:
+                            stop.wait(1)
+                            continue
+                        key, work = job
+                        try:
+                            status, message = execute(self.cfg, work, key, stop)
+                        except Exception:
+                            log.exception("Job %s failed", key)
+                            status, message = "failed", "Execution failed. Check station log."
+                        self.finish(key, status, message)
+            except Timeout:
+                stop.wait(2)
+            except Exception:
+                log.exception("Worker error")
+                stop.wait(5)
+
+    @contextmanager
+    def workers(self):
+        stop = Event()
+        threads = [
+            Thread(target=self.worker, args=(kind, stop), name=kind)
+            for kind in ("capture", "decode")
+        ]
+        for thread in threads:
+            thread.start()
+        try:
+            yield stop
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join()
+
+    def replenish(self, now: datetime):
+        cfg = self.cfg
+        passes = find_passes(cfg, catalog(cfg.paths, now), cfg.plan(), now)
+        existing = self.list()
+        for p in sorted(passes, key=lambda p: -p.elevation):
+            # Plan a short rolling horizon so the next opportunity can reflect
+            # improved elements and the outcome of the last reception.
+            if p.aos > now + timedelta(minutes=45):
+                continue
+            if any(
+                j["work"].norad == p.norad and j["work"].los > p.aos and j["work"].aos < p.los
+                for j in existing
+            ):
+                continue
+            try:
+                key = self.reserve(self.auto_work(p))
+                log.info("Reserved %s for %s", key, p.satellite)
+            except Conflict as error:
+                log.info("Skipped %s: %s", p.satellite, error)

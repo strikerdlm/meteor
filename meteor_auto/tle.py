@@ -1,149 +1,120 @@
-from __future__ import annotations
+"""Acquire and validate CelesTrak GP elements or an operator-provided offline file."""
 
-import time
+import itertools
+import json
 import logging
-from pathlib import Path
-from typing import Dict, List, Tuple, Optional
+import math
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 
-import requests
+import httpx
+from filelock import FileLock
+from sgp4.io import verify_checksum
+from skyfield.api import EarthSatellite, load
 
-DEFAULT_TLE_URL = "https://celestrak.org/NORAD/elements/weather.txt"
+from .config import Paths
+from .utils import utc_now
 
-logger = logging.getLogger(__name__)
-
-
-def _is_fresh(path: Path, max_age_hours: int) -> bool:
-    if not path.exists():
-        return False
-    age_seconds = time.time() - path.stat().st_mtime
-    return age_seconds <= max_age_hours * 3600
-
-
-def fetch_tles(
-    cache_dir: Path,
-    url: str = DEFAULT_TLE_URL,
-    max_age_hours: int = 6,
-    timeout_sec: int = 10,
-    backoff_attempts: int = 3,
-) -> str:
-    """
-    Fetch TLE catalog text with on-disk caching and simple backoff.
-
-    If network fetch fails, returns the cached copy if available.
-    """
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cache_file = cache_dir / "weather.tle"
-
-    if _is_fresh(cache_file, max_age_hours):
-        try:
-            return cache_file.read_text(encoding="utf-8")
-        except Exception:
-            pass
-
-    last_err: Optional[Exception] = None
-    for attempt in range(1, backoff_attempts + 1):
-        try:
-            logger.info("Fetching TLEs from %s (attempt %d)", url, attempt)
-            resp = requests.get(url, timeout=timeout_sec)
-            resp.raise_for_status()
-            text = resp.text
-            cache_file.write_text(text, encoding="utf-8")
-            return text
-        except Exception as e:
-            last_err = e
-            logger.warning(
-                "TLE fetch failed (attempt %d/%d): %s",
-                attempt,
-                backoff_attempts,
-                e,
-            )
-            time.sleep(min(2 ** attempt, 8))
-
-    logger.error("TLE fetch failed. Using cached copy if available.")
-    if cache_file.exists():
-        return cache_file.read_text(encoding="utf-8")
-    raise RuntimeError(f"Unable to fetch TLEs from {url}: {last_err}")
+URL = "https://celestrak.org/NORAD/elements/gp.php?GROUP=weather&FORMAT=json"
+TARGETS = {57166: "METEOR-M 2-3", 59051: "METEOR-M 2-4", 38771: "METOP-B", 43689: "METOP-C"}
+MAX_AGE = timedelta(days=7)
+REFRESH = 6 * 3600
+RETRY = 2 * 3600
+TS = load.timescale(builtin=True)
+log = logging.getLogger(__name__)
 
 
-def parse_tles(text: str) -> Dict[str, Tuple[str, str]]:
+@dataclass(frozen=True)
+class Catalog:
+    satellites: dict[int, EarthSatellite]
+    source: str
+    warning: str | None = None
+
+
+def parse_elements(text: str, now: datetime) -> dict[int, EarthSatellite]:
+    """Only propagate known spacecraft. Reject invalid and out-of-date records."""
+    result = {}
+    if text.lstrip().startswith("["):
+        records = json.loads(text)
+        if not all(isinstance(record, dict) for record in records):
+            raise ValueError("Expected GP records")
+        candidates = (
+            EarthSatellite.from_omm(TS, r) for r in records if int(r["NORAD_CAT_ID"]) in TARGETS
+        )
+    else:
+        candidates = _tle_satellites(text)
+    for sat in candidates:
+        epoch = sat.epoch.utc_datetime()
+        if not timedelta(days=-1) <= now - epoch <= MAX_AGE:
+            continue
+        orbit = sat.model
+        if not (
+            13 < orbit.no_kozai * 1440 / math.tau < 16
+            and 0 <= orbit.ecco < 0.1
+            and all(math.isfinite(v) for v in sat.at(sat.epoch).position.km)
+        ):
+            raise ValueError(f"Invalid orbit for {orbit.satnum}")
+        result[orbit.satnum] = sat
+    if not result:
+        raise ValueError("No supported spacecraft with recent elements (maximum age 7 days)")
+    return result
+
+
+def _tle_satellites(text: str):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    triples: Dict[str, Tuple[str, str]] = {}
-    i = 0
-    while i + 2 < len(lines):
-        name = lines[i]
-        l1 = lines[i + 1]
-        l2 = lines[i + 2]
-        if l1.startswith("1 ") and l2.startswith("2 "):
-            triples[name] = (l1, l2)
-            i += 3
-        else:
-            i += 1
-    return triples
+    for first, second in itertools.pairwise(lines):
+        if not first.startswith("1 ") or not second.startswith("2 "):
+            continue
+        if not first[2:7].isdigit() or int(first[2:7]) not in TARGETS:
+            continue
+        if (
+            len(first) != 69
+            or len(second) != 69
+            or first[2:7] != second[2:7]
+            or not first[-1].isdigit()
+            or not second[-1].isdigit()
+        ):
+            raise ValueError("Mismatched or truncated TLE")
+        verify_checksum(first, second)
+        yield EarthSatellite(first, second, TARGETS[int(first[2:7])], TS)
 
 
-_METEOR_PATTERNS: List[str] = [
-    "METEOR-M N2-3",
-    "METEOR-M N2-4",
-    "METEOR-M2 3",
-    "METEOR-M2 4",
-    "METEOR-M2-3",
-    "METEOR-M2-4",
-]
+def catalog(paths: Paths, now: datetime | None = None) -> Catalog:
+    now = now or utc_now()
+    if paths.elements:
+        return Catalog(
+            parse_elements(paths.elements.read_text(encoding="utf-8-sig"), now), "Local file"
+        )
 
-# NOAA APT/HRPT naming patterns (per SatDump satellite list and SatNOGS)
-_NOAA_PATTERNS: List[str] = [
-    "NOAA 15",
-    "NOAA-15",
-    "NOAA 19",
-    "NOAA-19",
-]
-
-# METOP AHRPT naming patterns
-_METOP_PATTERNS: List[str] = [
-    "METOP-B",
-    "METOP C",
-    "METOP-C",
-]
-
-
-def select_meteor_targets(
-    tles: Dict[str, Tuple[str, str]]
-) -> Dict[str, Tuple[str, str]]:
-    selected: Dict[str, Tuple[str, str]] = {}
-    for name, pair in tles.items():
-        upper = name.upper()
-        if any(p in upper for p in _METEOR_PATTERNS):
-            selected[name] = pair
-    return selected
-
-
-def select_targets(
-    tles: Dict[str, Tuple[str, str]],
-    bands: str = "lrpt",
-) -> Dict[str, Tuple[str, str]]:
-    """
-    Select LRPT/APT/HRPT-capable targets known to work with SatDump.
-
-    bands: "lrpt" | "hrpt" | "all"
-      - lrpt: METEOR-M N2-3/N2-4, NOAA APT (15/19)
-      - hrpt: METOP-B/C (AHRPT), NOAA HRPT (15/19)
-      - all: union of both
-    """
-    bands = bands.lower()
-    selected: Dict[str, Tuple[str, str]] = {}
-    for name, pair in tles.items():
-        u = name.upper()
-        is_meteor = any(p in u for p in _METEOR_PATTERNS)
-        is_noaa = any(p in u for p in _NOAA_PATTERNS)
-        is_metop = any(p in u for p in _METOP_PATTERNS)
-
-        if bands == "lrpt":
-            if is_meteor or is_noaa:
-                selected[name] = pair
-        elif bands == "hrpt":
-            if is_metop or is_noaa:
-                selected[name] = pair
-        else:  # all
-            if is_meteor or is_noaa or is_metop:
-                selected[name] = pair
-    return selected
+    paths.cache.mkdir(exist_ok=True, parents=True)
+    cache = paths.cache / "weather.json"
+    attempted = paths.cache / "weather.attempt"
+    with FileLock(str(paths.cache / "weather.lock"), timeout=25):
+        cached = {}
+        if cache.exists():
+            try:
+                cached = parse_elements(cache.read_text(encoding="utf-8"), now)
+            except (KeyError, ValueError, TypeError, OverflowError, OSError):
+                log.warning("Unusable GP cache", exc_info=True)
+            if cached and 0 <= time.time() - cache.stat().st_mtime < REFRESH:
+                return Catalog(cached, "CelesTrak cache")
+        if not attempted.exists() or time.time() - attempted.stat().st_mtime >= RETRY:
+            attempted.touch()
+            try:
+                response = httpx.get(URL, timeout=12, headers={"User-Agent": "meteor-auto/1.0"})
+                response.raise_for_status()
+                fresh = parse_elements(response.text, now)
+                if cached.keys() - fresh.keys():
+                    raise ValueError("Incomplete replacement catalog")
+                staged = cache.with_suffix(".tmp")
+                staged.write_text(response.text, encoding="utf-8")
+                staged.replace(cache)
+                return Catalog(fresh, "CelesTrak")
+            except (httpx.HTTPError, KeyError, TypeError, ValueError, OverflowError, OSError):
+                log.warning("GP refresh failed", exc_info=True)
+        if cached:
+            return Catalog(cached, "CelesTrak cache", "Refresh failed. Using cached orbits.")
+        raise ValueError(
+            "No recent orbits. Check the station log or set paths.elements. Retry in 2 h."
+        )

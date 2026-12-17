@@ -1,30 +1,51 @@
-from meteor_auto.config import load_config
+import pytest
+from pydantic import ValidationError
+
+from meteor_auto.config import Config, load_config
 
 
-def test_env_overrides(monkeypatch):
-	monkeypatch.setenv("METEOR_AUTO_LOOKAHEAD_H", "12")
-	monkeypatch.setenv("METEOR_AUTO_MIN_ELEV_DEG", "30")
-	cfg = load_config(None)
-	assert cfg.lookahead_hours == 12
-	assert cfg.min_elevation_deg == 30
+def test_env_and_file(tmp_path):
+    file = tmp_path / "station.yaml"
+    file.write_text(
+        "qth: {lat: 10, lon: -70, alt: 100}\nlookahead: 6\nmin_elev: 15\nsatdump: {agc: 'false'}"
+    )
+    c = load_config(
+        file,
+        {"METEOR_AUTO_LAT": "35", "METEOR_AUTO_BIAS_TEE": "false", "METEOR_AUTO_LOOKAHEAD_H": "12"},
+    )
+    assert (c.qth.lat, c.qth.lon, c.qth.alt, c.lookahead, c.min_elev) == (35, -70, 100, 12, 15)
+    assert not c.satdump.bias and not c.satdump.agc
 
 
-def test_file_merge(tmp_path):
-	cfg_file = tmp_path / "cfg.yaml"
-	cfg_file.write_text(
-		"""
-		qth:
-		  lat: 10
-		  lon: -70
-		  alt: 100
-		lookahead: 6
-		min_elev: 15
-		""",
-		encoding="utf-8",
-	)
-	cfg = load_config(str(cfg_file))
-	assert cfg.qth.latitude_deg == 10
-	assert cfg.qth.longitude_deg == -70
-	assert cfg.qth.altitude_m == 100
-	assert cfg.lookahead_hours == 6
-	assert cfg.min_elevation_deg == 15
+def test_default_example():
+    assert load_config("configs/config.example.yaml", {}) == Config()
+
+
+def test_env_replaces_legacy_alias(tmp_path):
+    file = tmp_path / "legacy.yaml"
+    file.write_text("qth: {latitude: 10}\nsatdump: {gain_db: 10}")
+    cfg = load_config(file, {"METEOR_AUTO_LAT": "61", "METEOR_AUTO_GAIN_DB": "24"})
+    assert (cfg.qth.lat, cfg.satdump.gain) == (61, 24)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"qth": {"lat": 92}},
+        {"qth": {"lon": "nan"}},
+        {"lookahead": 169},
+        {"min_elev": -1},
+        {"satdump": {"samplerate": 1}},
+        {"satdump": {"bias": "maybe"}},
+        {"timezone": "bogus"},
+        {"typo": 1},
+    ],
+)
+def test_reject_invalid_settings(values):
+    with pytest.raises(ValidationError):
+        Config.model_validate(values)
+
+
+def test_explicit_config_cannot_silently_fall_back(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        load_config(tmp_path / "missing.yml")

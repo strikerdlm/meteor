@@ -1,30 +1,36 @@
-# meteor-auto example configuration
-
+# Paths are relative to the working directory. Never commit station-specific files.
 qth:
-  lat: 4.7110
+  name: Bogotá
+  lat: 4.711
   lon: -74.0721
-  alt: 2640  # meters
-
-lookahead: 24   # hours
-min_elev: 20.0  # degrees
+  alt: 2640
+timezone: UTC
+lookahead: 24
+min_elev: 20    # minimum peak elevation in degrees
+horizon: 0      # AOS / LOS elevation mask in degrees
+band: lrpt      # lrpt, hrpt or all
 
 frequencies:
   primary: 137900000
   backup: 137100000
-
 pipelines:
   primary: meteor_m2-x_lrpt
   fallback: meteor_m2-x_lrpt_80k
-
 satdump:
   path: satdump
+  cli: v1        # v2 for builds with 'legacy live' and 'pipeline'
   gain: 40
   bias: false
   samplerate: 1024000
   agc: false
-  # http_bind: 0.0.0.0:8080
-
+  ppm: 0
+  airspy_gain: 18
+  airspy_rate: 6000000
+  pre_seconds: 120
+  post_seconds: 60
 paths:
   outputs: outputs
   logs: logs
   cache: .cache
+  recordings: recordings
+  # elements: /path/to/weather.json  # local CelesTrak GP JSON or 3-line TLE

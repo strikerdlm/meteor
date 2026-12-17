@@ -1,33 +1,46 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "meteor-auto"
-version = "0.1.0"
-description = "Headless automation to predict METEOR-M passes and run SatDump"
+version = "1.0.0"
+description = "Local weather satellite pass planner, SatDump receiver and decoding console"
 readme = "README.md"
-requires-python = ">=3.10"
-license = {text = "MIT"}
+requires-python = ">=3.11"
+license = "MIT"
 authors = [{name = "FAC"}]
-keywords = ["satellites", "LRPT", "METEOR-M", "SatDump", "automation"]
-classifiers = [
-    "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: MIT License",
-    "Operating System :: OS Independent"
-]
 dependencies = [
-    "skyfield>=1.49",
-    "APScheduler>=3.10",
-    "PyYAML>=6.0.2",
-    "requests>=2.31.0",
-    "python-dotenv>=1.0.1",
-    "rich>=13.7.1"
+    "fastapi>=0.121,<1",
+    "filelock>=3.20,<4",
+    "httpx>=0.28,<1",
+    "numpy>=2,<3",
+    "pydantic>=2.11,<3",
+    "python-dotenv>=1.1,<2",
+    "PyYAML>=6.0.2,<7",
+    "sgp4>=2.24,<3",
+    "skyfield>=1.53,<2",
+    "tzdata>=2025.2",
+    "uvicorn>=0.37,<1",
 ]
 
 [project.scripts]
 meteor-auto = "meteor_auto.cli:main"
 
+[dependency-groups]
+dev = ["pytest>=8.4,<10", "ruff>=0.14,<1"]
+
 [tool.setuptools.packages.find]
-where = ["."]
 include = ["meteor_auto*"]
+
+[tool.setuptools.package-data]
+meteor_auto = ["static/*", "static/assets/*"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
