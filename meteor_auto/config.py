@@ -1,134 +1,155 @@
+"""The server owns paths and radio settings. Clients can supply only observer geometry."""
+
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
-from typing import Optional
+from pathlib import Path
+from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .utils import load_yaml_lazy
+import yaml
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
-
-@dataclass
-class QTH:
-	latitude_deg: float = 4.7110
-	longitude_deg: float = -74.0721
-	altitude_m: float = 2640.0
+Band = Literal["lrpt", "hrpt", "all"]
+Pipeline = Literal["meteor_m2-x_lrpt", "meteor_m2-x_lrpt_80k"]
 
 
-@dataclass
-class Frequencies:
-	primary_hz: float = 137_900_000.0
-	backup_hz: float = 137_100_000.0
+class Settings(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        allow_inf_nan=False,
+        validate_assignment=True,
+        populate_by_name=True,
+        str_strip_whitespace=True,
+    )
 
 
-@dataclass
-class Pipelines:
-	primary: str = "meteor_m2-x_lrpt"
-	fallback: str = "meteor_m2-x_lrpt_80k"
+class QTH(Settings):
+    name: str = Field("Bogotá", min_length=1, max_length=40)
+    lat: float = Field(
+        4.711, ge=-90, le=90, validation_alias=AliasChoices("lat", "latitude", "latitude_deg")
+    )
+    lon: float = Field(
+        -74.0721,
+        ge=-180,
+        le=180,
+        validation_alias=AliasChoices("lon", "longitude", "longitude_deg"),
+    )
+    alt: float = Field(
+        2640, ge=-500, le=10000, validation_alias=AliasChoices("alt", "altitude", "altitude_m")
+    )
 
 
-@dataclass
-class Satdump:
-	path: str = "satdump"
-	gain_db: float = 40.0
-	bias_tee: bool = False
-	sample_rate_sps: float = 1.024e6
-	enable_agc: bool = False
-	http_bind: Optional[str] = None  # e.g. "0.0.0.0:8080"
+class Frequencies(Settings):
+    primary: int = Field(137900000, ge=137000000, le=138000000)
+    backup: int = Field(137100000, ge=137000000, le=138000000)
 
 
-@dataclass
-class Paths:
-	outputs_dir: str = "outputs"
-	logs_dir: str = "logs"
-	cache_dir: str = ".cache"
+class Pipelines(Settings):
+    primary: Pipeline = "meteor_m2-x_lrpt"
+    fallback: Pipeline = "meteor_m2-x_lrpt_80k"
 
 
-@dataclass
-class Config:
-	qth: QTH = field(default_factory=QTH)
-	frequencies: Frequencies = field(default_factory=Frequencies)
-	pipelines: Pipelines = field(default_factory=Pipelines)
-	satdump: Satdump = field(default_factory=Satdump)
-	paths: Paths = field(default_factory=Paths)
-	lookahead_hours: int = 24
-	min_elevation_deg: float = 20.0
-	timezone: str = "UTC"
+class Radio(Settings):
+    path: str = Field("satdump", min_length=1)
+    cli: Literal["v1", "v2"] = "v1"
+    gain: float = Field(40, ge=0, le=50, validation_alias=AliasChoices("gain", "gain_db"))
+    bias: bool = Field(False, validation_alias=AliasChoices("bias", "bias_tee"))
+    samplerate: int = Field(
+        1024000,
+        ge=256000,
+        le=3200000,
+        validation_alias=AliasChoices("samplerate", "sample_rate_sps"),
+    )
+    agc: bool = Field(False, validation_alias=AliasChoices("agc", "enable_agc"))
+    ppm: int = Field(0, ge=-200, le=200)
+    http_bind: str | None = None
+    airspy_gain: int = Field(18, ge=0, le=21)
+    airspy_rate: int = Field(6000000, ge=3000000, le=20000000)
+    pre_seconds: int = Field(120, ge=0, le=600)
+    post_seconds: int = Field(60, ge=0, le=600)
 
 
-_ENV_MAP = {
-	"METEOR_AUTO_LAT": ("qth", "latitude_deg", float),
-	"METEOR_AUTO_LON": ("qth", "longitude_deg", float),
-	"METEOR_AUTO_ALT_M": ("qth", "altitude_m", float),
-	"METEOR_AUTO_LOOKAHEAD_H": ("lookahead_hours", None, int),
-	"METEOR_AUTO_MIN_ELEV_DEG": ("min_elevation_deg", None, float),
-	"METEOR_AUTO_GAIN_DB": ("satdump", "gain_db", float),
-	"METEOR_AUTO_BIAS_TEE": ("satdump", "bias_tee", lambda v: str(v).lower() in {"1", "true", "yes", "on"}),
-	"METEOR_AUTO_FREQ_PRIMARY_HZ": ("frequencies", "primary_hz", float),
-	"METEOR_AUTO_FREQ_BACKUP_HZ": ("frequencies", "backup_hz", float),
-	"METEOR_AUTO_SAMPLERATE_SPS": ("satdump", "sample_rate_sps", float),
-	"METEOR_AUTO_OUTPUTS_DIR": ("paths", "outputs_dir", str),
-	"METEOR_AUTO_LOGS_DIR": ("paths", "logs_dir", str),
-	"METEOR_AUTO_CACHE_DIR": ("paths", "cache_dir", str),
-	"METEOR_AUTO_SATDUMP_PATH": ("satdump", "path", str),
+class Paths(Settings):
+    outputs: Path = Field(Path("outputs"), validation_alias=AliasChoices("outputs", "outputs_dir"))
+    logs: Path = Field(Path("logs"), validation_alias=AliasChoices("logs", "logs_dir"))
+    cache: Path = Field(Path(".cache"), validation_alias=AliasChoices("cache", "cache_dir"))
+    recordings: Path = Path("recordings")
+    elements: Path | None = None
+
+
+class Plan(Settings):
+    qth: QTH = Field(default_factory=QTH)
+    lookahead: int = Field(24, ge=1, le=168)
+    min_elev: float = Field(20, ge=0, le=90)
+    horizon: float = Field(0, ge=0, le=45)
+    band: Band = "lrpt"
+
+
+class Config(Plan):
+    frequencies: Frequencies = Field(default_factory=Frequencies)
+    pipelines: Pipelines = Field(default_factory=Pipelines)
+    satdump: Radio = Field(default_factory=Radio)
+    paths: Paths = Field(default_factory=Paths)
+    timezone: str = "UTC"
+
+    @field_validator("timezone")
+    @classmethod
+    def valid_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError("Unknown timezone") from exc
+        return value
+
+    def plan(self) -> Plan:
+        return Plan.model_validate(self.model_dump(include=set(Plan.model_fields)))
+
+
+_ENV = {
+    "LAT": "qth.lat",
+    "LON": "qth.lon",
+    "ALT_M": "qth.alt",
+    "STATION": "qth.name",
+    "LOOKAHEAD_H": "lookahead",
+    "MIN_ELEV_DEG": "min_elev",
+    "HORIZON_DEG": "horizon",
+    "GAIN_DB": "satdump.gain",
+    "BIAS_TEE": "satdump.bias",
+    "SATDUMP_PATH": "satdump.path",
+    "SAMPLERATE_SPS": "satdump.samplerate",
+    "FREQ_PRIMARY_HZ": "frequencies.primary",
+    "FREQ_BACKUP_HZ": "frequencies.backup",
+    "OUTPUTS_DIR": "paths.outputs",
+    "LOGS_DIR": "paths.logs",
+    "CACHE_DIR": "paths.cache",
+    "RECORDINGS_DIR": "paths.recordings",
+    "ELEMENTS": "paths.elements",
+    "SATDUMP_CLI": "satdump.cli",
+    "BAND": "band",
 }
 
 
-def _apply_env_overrides(cfg: Config, env: Optional[dict] = None) -> Config:
-	env = env or os.environ
-	for key, (section, field_name, caster) in _ENV_MAP.items():
-		if key not in env:
-			continue
-		value = caster(env[key])
-		if field_name is None:
-			setattr(cfg, section, value)
-		else:
-			section_obj = getattr(cfg, section)
-			setattr(section_obj, field_name, value)
-	return cfg
-
-
-def _merge_from_mapping(cfg: Config, data: dict) -> Config:
-	# Shallow merge for known sections
-	if "qth" in data:
-		q = data["qth"]
-		cfg.qth.latitude_deg = float(q.get("lat", q.get("latitude", cfg.qth.latitude_deg)))
-		cfg.qth.longitude_deg = float(q.get("lon", q.get("longitude", cfg.qth.longitude_deg)))
-		cfg.qth.altitude_m = float(q.get("alt", q.get("altitude", cfg.qth.altitude_m)))
-	if "lookahead" in data:
-		cfg.lookahead_hours = int(data["lookahead"])
-	if "min_elev" in data:
-		cfg.min_elevation_deg = float(data["min_elev"])
-	if "frequencies" in data:
-		f = data["frequencies"]
-		cfg.frequencies.primary_hz = float(f.get("primary", cfg.frequencies.primary_hz))
-		cfg.frequencies.backup_hz = float(f.get("backup", cfg.frequencies.backup_hz))
-	if "pipelines" in data:
-		p = data["pipelines"]
-		cfg.pipelines.primary = str(p.get("primary", cfg.pipelines.primary))
-		cfg.pipelines.fallback = str(p.get("fallback", cfg.pipelines.fallback))
-	if "satdump" in data:
-		s = data["satdump"]
-		cfg.satdump.path = str(s.get("path", cfg.satdump.path))
-		cfg.satdump.gain_db = float(s.get("gain", s.get("gain_db", cfg.satdump.gain_db)))
-		cfg.satdump.bias_tee = bool(s.get("bias", s.get("bias_tee", cfg.satdump.bias_tee)))
-		cfg.satdump.sample_rate_sps = float(
-			s.get("samplerate", s.get("sample_rate_sps", cfg.satdump.sample_rate_sps))
-		)
-		cfg.satdump.enable_agc = bool(s.get("agc", s.get("enable_agc", cfg.satdump.enable_agc)))
-		cfg.satdump.http_bind = s.get("http_bind", cfg.satdump.http_bind)
-	if "paths" in data:
-		p = data["paths"]
-		cfg.paths.outputs_dir = str(p.get("outputs", p.get("outputs_dir", cfg.paths.outputs_dir)))
-		cfg.paths.logs_dir = str(p.get("logs", p.get("logs_dir", cfg.paths.logs_dir)))
-		cfg.paths.cache_dir = str(p.get("cache", p.get("cache_dir", cfg.paths.cache_dir)))
-	return cfg
-
-
-def load_config(path: Optional[str] = None, env: Optional[dict] = None) -> Config:
-	cfg = Config()
-	if path:
-		data = load_yaml_lazy(path)
-		if isinstance(data, dict):
-			cfg = _merge_from_mapping(cfg, data)
-	cfg = _apply_env_overrides(cfg, env)
-	return cfg
+def load_config(path: str | Path | None = None, env: dict | None = None) -> Config:
+    values = os.environ if env is None else env
+    data = {}
+    if path is not None:
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8-sig").expandtabs(2))
+        if not isinstance(data, dict):
+            raise ValueError("Expected a station configuration mapping")
+    for suffix, field in _ENV.items():
+        key = "METEOR_AUTO_" + suffix
+        if key in values:
+            parent, sep, name = field.partition(".")
+            if sep:
+                if not isinstance(data.setdefault(parent, {}), dict):
+                    raise ValueError(f"Expected a mapping for {parent}")
+                # Resolve an older YAML alias before applying the canonical override.
+                field_info = Config.model_fields[parent].annotation.model_fields[name]
+                if isinstance(field_info.validation_alias, AliasChoices):
+                    for alias in field_info.validation_alias.choices:
+                        data[parent].pop(alias, None)
+                data[parent][name] = values[key]
+            else:
+                data[parent] = values[key]
+    return Config.model_validate(data)

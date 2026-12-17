@@ -1,2 +1,3 @@
-__all__ = ["__version__"]
-__version__ = "0.1.0"
+"""Weather satellite ground station."""
+
+__version__ = "1.0.0"

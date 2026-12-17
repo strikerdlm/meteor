@@ -1,207 +1,62 @@
-# meteor-auto
+# Meteor
 
-Headless, reliable automation to predict METEOR-M N2-3/N2-4 passes (Bogotá: 4.7110, -74.0721), schedule SatDump live captures, and decode LRPT (OQPSK, 72 ksym/s). Designed for headless operation with retries, fallbacks, and systemd.
+Plan a weather satellite pass, reserve a receiver and inspect the resulting images from one local console. Meteor runs a Python service with FastAPI, Skyfield and SQLite. The interface uses TypeScript, React and Three.js. Prediction works without radio hardware.
 
-## What this does
+## Start the console
 
-- **Predict passes** for METEOR-M, NOAA APT/HRPT, and METOP AHRPT using Skyfield with Celestrak weather TLEs
-- **Schedule SatDump** live runs per pass at a fixed center frequency (no LO Doppler correction)
-- **Create outputs per pass** in timestamped directories
-- **Handle fallbacks**: if recent runs fail to lock/produce frames, next pass tries alternate frequency/pipeline
-- **One device at a time**: prevents overlapping runs via a lock file
-- **Logs**: rotating file logs plus concise console output
+Install Python 3.11 or newer, [uv](https://docs.astral.sh/uv/) and Node.js 22.13+ or 24 LTS. Run these commands from the repository root on Windows, macOS or Linux.
 
-Defaults reflect 2025 facts:
-
-- LRPT/APT band ~137 MHz; HRPT/AHRPT around ~1700 MHz
-- METEOR-M: LRPT 137.1/137.9 MHz; HRPT ~1700 MHz
-- METOP-B/C: AHRPT 1701.3 MHz
-- NOAA-15/19: APT/HRPT in 137 MHz / 1.7 GHz bands
-- RTL-SDR v4 + bias-tee LNA (137 MHz SAW) recommended; 1.024 Msps stable; avoid 250 ksps
-
-## Zero-to-first-pass (Windows & Linux)
-
-1. Hardware
-   - Plug the RTL-SDR (v4 recommended). For 137 MHz (LRPT/APT), use a V-dipole or QFH. For HRPT/AHRPT (~1.7 GHz), use an L-band dish/helix + LNA.
-   - Optional: enable bias-tee if your LNA requires it.
-2. Software
-   - Install Python 3.10+ and SatDump CLI (verify with `satdump --version`).
-   - Clone and install this repo in editable mode (see Quick start below).
-3. Create a config
-   - Copy `configs/config.example.yaml` to `configs/config.yaml` and adjust paths/QTH if needed.
-4. Start the dashboard
-   - `streamlit run scripts/streamlit_app.py`
-   - In the sidebar, optionally load a `.env` for overrides. Confirm `Config path` points to your YAML.
-5. Choose antenna and targets
-   - In Pass prediction: pick an Antenna profile (e.g., “Dipole 137 MHz” for LRPT/APT or “L-band HRPT (dish)” for HRPT).
-   - The target set (LRPT/HRPT/All) and a recommended minimum elevation will be prefilled.
-6. Find passes
-   - Click “Find passes” to fetch TLEs and compute upcoming passes for your QTH. Use “Dry-run schedule” to validate without capturing.
-7. Headless scheduling (optional)
-   - Keep the backend running via `meteor-auto run` (systemd/NSSM) for reliable unattended scheduling while the UI is used for planning.
-
-### Dipole length helper (137 MHz)
-
-- The app includes an Antenna helper popover to size a 137 MHz V-dipole:
-  - Quarter-wave leg length per side: `0.25 * c / f * VF`. A common practical value at 137.9 MHz with VF≈0.95 is ~34.5 cm per leg (≈13.6 in). At 137.1 MHz it is ~35.0 cm (≈13.8 in).
-  - Form a V at ~120°–135°, mount outdoors with clear sky view, and route coax away from the elements.
-- HRPT/AHRPT requires an L-band dish/helix and is not suitable for a 137 MHz dipole.
-
-## Quick start (Linux)
-
-1. Install prerequisites
-   - SatDump CLI in PATH (test with `satdump --version`)
-   - Python 3.10+
-   - Optional: `tl_biast` if you use bias-tee
-
-2. Clone and install
-
-```bash
-git clone https://github.com/strikerdlm/meteor.git
-cd meteor
-python -m venv .venv
-source .venv/bin/activate
-pip install -e .
+```sh
+uv sync --locked
+npm --prefix frontend ci
+npm --prefix frontend run build
+uv run meteor-auto --config configs/config.example.yaml serve
 ```
 
-1. Configure
+Open [the station](http://127.0.0.1:8000) or [the API reference](http://127.0.0.1:8000/docs). A wheel built **after** the frontend build includes the console. Install that wheel with pip and run `meteor-auto serve` without Node.js.
 
-Copy the example and edit if needed:
+The example station is Bogotá at 4.711° N, 74.0721° W and 2,640 m. Copy [the example](configs/config.example.yaml) to `configs/config.yaml`, adjust the receiver and paths, then supply `--config configs/config.yaml`. With no file argument the CLI uses built-in defaults plus environment overrides.
 
-```bash
-mkdir -p configs
-cp configs/config.example.yaml configs/config.yaml
+### Your first pass
+
+1. Open the station name to set coordinates and a display time zone. Use **Filters** to choose the receiving band, minimum peak elevation and horizon mask. These preferences stay in the browser. The headless scheduler reads its own configuration.
+2. Select a pass. Drag the globe or use the arrow keys. In **Pass details**, move through the contact to read azimuth, elevation, slant range, altitude and predicted Doppler. Export the samples to CSV for analysis. The globe previews the selected pass with illustrative light and cloud cover.
+3. Open **Schedule capture** to preview the command, timing margins, receiver and frequency. Previewing never starts the radio. Confirm only when the receiver is configured. Keep Meteor running. Cancel queued jobs under **Schedule**.
+4. Open **Recordings** to inspect recent jobs, download products and check the SatDump log. To reprocess a file, put a copy in `recordings/` and choose **Decode file**. The CLI also accepts an explicit local path.
+
+## Receiver profiles
+
+| Spacecraft | Mode | Starting configuration |
+| --- | --- | --- |
+| METEOR-M 2-3 and 2-4 | LRPT | RTL-SDR at 1.024 MS/s, 137.900 MHz, 72 ksym/s |
+| MetOp-B and MetOp-C | AHRPT | Airspy at 6 MS/s, 1701.300 MHz, L-band antenna |
+| Archived NOAA-15, 18 and 19 | APT | Recorded mono audio WAV and the correct spacecraft number |
+
+Check the actual transmission mode and your receiver's supported rates. METEOR also offers 137.100 MHz and the 80 ksym/s decoder as independent choices. Pass visibility cannot establish that a transmitter is on. Live tuning is fixed. The Doppler readout is a prediction. NOAA retired the [POES constellation](https://www.nesdis.noaa.gov/news/legacy-orbit-noaa-decommissions-the-poes-satellite-constellation) in 2025.
+
+Install [SatDump](https://github.com/SatDump/SatDump/releases) separately for capture or decoding. Set `satdump.path` if it is outside PATH. Use `cli: v1` for the published 1.2.2 syntax. Use `cli: v2` for builds exposing `satdump legacy live` and `satdump pipeline`. Check your build before unattended operation. Bias power defaults to off.
+
+## Command line
+
+```sh
+uv run meteor-auto --band all list-passes --hours 48
+uv run meteor-auto --min-elev 30 list-passes --json
+uv run meteor-auto --config configs/config.yaml run --dry-run
+uv run meteor-auto inspect recordings/meteor.cadu
+uv run meteor-auto decode recordings/meteor.cadu
+uv run meteor-auto decode recordings/pass.cs16 --samplerate 1024000
+uv run meteor-auto decode recordings/archive.wav --pipeline noaa_apt --noaa 18
 ```
 
-Key defaults (see full reference below):
+**Unattended capture** starts with `uv run meteor-auto --config configs/config.yaml run`. This continuously reserves eligible passes. Use `serve` to operate the local console and execute reserved jobs. Run one station per receiver with a single configuration and cache directory. See the [systemd example](systemd/meteor-auto.service).
 
-- QTH Bogotá: lat 4.7110, lon -74.0721, alt 2640 m
-- Lookahead 24 h, min elevation 20°
-- SatDump: samplerate 1.024 Msps; no AGC; gain 40 dB; optional `--bias`
+## Upgrading from 0.1
 
-1. Explore passes
+The Streamlit application and dependency have been removed. Back up any private `scripts/configs/config.yaml`, caches and logs before upgrading an old checkout. Move station settings into the ignored `configs/config.yaml`. Run the console commands above. The old YAML keys and environment overrides remain supported. Unknown keys, invalid values and missing explicit files now raise errors.
 
-```bash
-meteor-auto --config configs/config.yaml list-passes --hours 6
-```
+The minimum Python version is 3.11. The internal Python modules changed. Use the CLI or HTTP API for integrations. The service now reads validated CelesTrak GP JSON by default. To use a recent local JSON or checksummed TLE file offline, set `paths.elements`. A fresh checkout contains no operational orbits or simulated passes.
 
-If you see "No passes within lookahead window", try a larger window.
-
-1. Run scheduler (dry-run first)
-
-```bash
-meteor-auto --config configs/config.yaml --lookahead 24 --min-elev 20 run --dry-run
-```
-
-Then actually schedule and run:
-
-```bash
-meteor-auto --config configs/config.yaml --lookahead 24 --min-elev 20 run
-```
-
-Outputs appear under `outputs/DATE_TIME_SAT/`. Logs go to `logs/meteor-auto.log`.
-
-## Quick start (Windows PowerShell)
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -e .
-Copy-Item configs\config.example.yaml configs\config.yaml
-meteor-auto --config configs\config.yaml list-passes --hours 6
-```
-
-## Configuration reference
-
-Config can be YAML/JSON; env vars override fields.
-
-Example (`configs/config.example.yaml`):
-
-```yaml
-qth:
-  lat: 4.7110
-  lon: -74.0721
-  alt: 2640
-
-lookahead: 24
-min_elev: 20
-
-frequencies:
-  primary: 137900000
-  backup: 137100000
-
-pipelines:
-  primary: meteor_m2-x_lrpt
-  fallback: meteor_m2-x_lrpt_80k
-
-satdump:
-  path: satdump
-  gain: 40
-  bias: false
-  samplerate: 1024000
-  agc: false
-  # http_bind: 0.0.0.0:8080
-
-paths:
-  outputs: outputs
-  logs: logs
-  cache: .cache
-```
-
-Environment variable overrides:
-
-- METEOR_AUTO_LAT, METEOR_AUTO_LON, METEOR_AUTO_ALT_M
-- METEOR_AUTO_LOOKAHEAD_H, METEOR_AUTO_MIN_ELEV_DEG
-- METEOR_AUTO_FREQ_PRIMARY_HZ, METEOR_AUTO_FREQ_BACKUP_HZ
-- METEOR_AUTO_GAIN_DB, METEOR_AUTO_BIAS_TEE, METEOR_AUTO_SAMPLERATE_SPS, METEOR_AUTO_SATDUMP_PATH
-- METEOR_AUTO_OUTPUTS_DIR, METEOR_AUTO_LOGS_DIR, METEOR_AUTO_CACHE_DIR
-
-### Optional: .env
-
-You can place overrides in a `.env` file and load it via:
-
-```bash
-meteor-auto --env .env run --dry-run
-```
-
-Any variables in `.env` will be applied before the config file is loaded.
-
-## How scheduling works
-
-- Passes computed with Skyfield sampling every 10 s; sufficient with margins
-- Capture starts ~120 s before AOS; timeout covers duration + pre/post margins
-- Single SDR: a `capture.lock` prevents overlap; stale locks (>4 h) are removed
-- Fallbacks after failures (no lock/frames): try backup frequency and 80k pipeline next time
-
-## Hardware tips
-
-- Antennas: V-dipole/QFH for 137 MHz LRPT/APT; L-band dish/helix + LNA for HRPT/AHRPT
-- RF front-end: filtered LNA near antenna; avoid FM broadcast overload
-- SDR: RTL-SDR v4 recommended; keep samplerate 1.024 Msps; avoid 250 ksps
-- Do not Doppler-correct LO; keep center frequency fixed; Costas loop will handle small offset
-
-## Streamlit UI (optional)
-
-Local dashboard for configuration, pass prediction, dry-run scheduling, and log viewing.
-
-Install (already included in `requirements.txt`):
-
-```bash
-pip install -r requirements.txt
-```
-
-Run the UI:
-
-```bash
-streamlit run scripts/streamlit_app.py
-```
-
-Notes:
-
-- Keep the headless scheduler running separately for reliability (e.g., `meteor-auto run`).
-- The UI reads/writes `configs/config.yaml` and respects env overrides (you can load a `.env`).
-- Use the UI for planning/monitoring; captures are still executed by the backend.
-
-## License
-
-MIT
+- [Operation, configuration and recovery](docs/operations.md)
+- [Forecasting, decoder behavior and research sources](docs/methods.md)
+- [Development, tests and packaging](CONTRIBUTING.md)
+- [Asset sources and credits](docs/assets.md)
