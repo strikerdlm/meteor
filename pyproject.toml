@@ -12,7 +12,7 @@ license = "MIT"
 authors = [{name = "FAC"}]
 dependencies = [
     "fastapi>=0.121,<1",
-    "filelock>=3.20,<4",
+    "filelock>=3.20,<5",
     "httpx>=0.28,<1",
     "numpy>=2,<3",
     "pydantic>=2.11,<3",
