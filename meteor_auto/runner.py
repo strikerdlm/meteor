@@ -253,6 +253,32 @@ def classify(folder: Path, returncode: int) -> tuple[str, str]:
     return "failed", "No image or frame output"
 
 
+def record_sources(cfg: Config, work: Work, folder: Path) -> None:
+    """Keep content identities outside the public product list for local comparisons."""
+    if work.recording:
+        item = recordings(cfg).get(work.recording)
+        if not item:
+            return
+        paths = [inside(cfg.paths.recordings, item["name"])]
+    else:
+        paths = [
+            inside(folder, p["name"])
+            for p in inventory(folder)
+            if Path(p["name"]).suffix.lower() in LEVELS
+        ]
+    receipts = []
+    for path in paths:
+        before = path.stat()
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        after = path.stat()
+        if (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns):
+            receipts.append(digest)
+    if receipts:
+        with (folder / "recording-sha256.json").open("x", encoding="ascii") as stream:
+            json.dump(receipts, stream)
+
+
 def execute(cfg: Config, work: Work, directory: str, stop: Event) -> tuple[str, str]:
     folder = (cfg.paths.outputs / directory).resolve()
     folder.mkdir(parents=True, exist_ok=False)
@@ -312,4 +338,8 @@ def execute(cfg: Config, work: Work, directory: str, stop: Event) -> tuple[str, 
         ),
         encoding="utf-8",
     )
+    try:
+        record_sources(cfg, work, folder)
+    except (ValueError, OSError):
+        log.warning("Source fingerprint unavailable for %s", directory)
     return result

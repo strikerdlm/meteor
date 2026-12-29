@@ -44,6 +44,69 @@ test("predict, inspect, preview, reserve and cancel", async ({ page }) => {
   await expect(dialog).toContainText("weather.cadu");
   await button("Start decode").click();
   await expect(page.locator(".job")).toContainText("weather.cadu");
+  await expect(page.locator(".job")).toContainText("decoded", {
+    timeout: 15000,
+  });
+  let approvals = 0;
+  await page.route("**/api/jobs/*/inspection?*", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({
+      response,
+      json: { ...(await response.json()), vision_available: true },
+    });
+  });
+  await page.route("**/api/jobs/*/vision", async (route) => {
+    const request = route.request().postDataJSON();
+    expect(request.approved).toBe(true);
+    expect(request.mask).toEqual([0]);
+    expect(request.preview_sha256).toMatch(/^[a-f0-9]{64}$/);
+    approvals++;
+    await route.fulfill({
+      json: {
+        name: request.name,
+        findings: [{ region: "bottom", defect: "blank" }],
+      },
+    });
+  });
+  await page.locator(".job").click();
+  await expect(dialog).toContainText("128 × 96 px");
+  await expect(dialog).toContainText("Local · blank · whole");
+  await expect(dialog).toContainText("2 discontinuities");
+  await button("Prepare vision review").click();
+  const send = button("Send thumbnail");
+  await expect(send).toBeDisabled();
+  const approval = dialog.getByRole("checkbox");
+  await approval.check();
+  await button("Hide tile 1").click();
+  await expect(approval).not.toBeChecked();
+  await expect(button("Hide tile 1")).toHaveAttribute("aria-pressed", "true");
+  expect(approvals).toBe(0);
+  await approval.check();
+  await send.click();
+  await expect(dialog).toContainText("Vision · blank · bottom");
+  expect(approvals).toBe(1);
+  await dialog.getByText("Last SatDump lines").click();
+  await expect(dialog.locator("pre")).toContainText("Decoder exit 0");
+  await dialog
+    .getByLabel("Operator review")
+    .selectOption({ label: "Consider another decode" });
+  const review = page.waitForEvent("download");
+  await button("Export review · JSON").click();
+  expect((await review).suggestedFilename()).toMatch(/-review.json$/);
+  await page.keyboard.press("Escape");
+  await button("Decode file").click();
+  await button("Start decode").click();
+  await expect(page.locator(".job").filter({ hasText: "decoded" })).toHaveCount(
+    2,
+    { timeout: 15000 },
+  );
+  await page.locator(".job").first().click();
+  await dialog.getByLabel("Same recording").selectOption({ index: 1 });
+  await expect(dialog.locator(".plate")).toHaveCount(2);
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
   expect(faults).toEqual([]);
 });
 
