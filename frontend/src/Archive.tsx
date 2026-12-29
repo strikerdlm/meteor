@@ -1,3 +1,4 @@
+import { Inspection } from "./Inspection";
 import { useState, useEffect } from "react";
 import { ChevronRight, FileAudio, RefreshCw } from "lucide-react";
 import {
@@ -132,6 +133,10 @@ export function Result({ job, done }: { job: Job; done: () => void }) {
           {cancel ? "Confirm cancellation" : "Cancel job"}
         </button>
       )}
+      {!pending(job) && !["cancelled", "missed"].includes(job.status) && (
+        <Inspection key={job.id} id={job.id} />
+      )}
+      {products.length > 0 && <h3>Original products</h3>}
       <div className="products">
         {products.map((file) => (
           <a
@@ -140,7 +145,6 @@ export function Result({ job, done }: { job: Job; done: () => void }) {
             target="_blank"
             rel="noreferrer"
           >
-            {file.image && <img loading="lazy" src={url(file.name)} alt="" />}
             <span>
               {file.name}
               <small>{size(file.bytes)}</small>

@@ -9,13 +9,13 @@ from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from filelock import Timeout
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import __version__
+from . import __version__, inspection
 from .config import Config, Plan, Settings
 from .predict import find_passes
 from .runner import Decode, Profile, capture, command, decode, inside, inventory, recordings
@@ -181,6 +181,71 @@ def create_app(cfg: Config) -> FastAPI:
     @app.get("/api/jobs/{key}/files")
     def files(key: str):
         return products(key)[1]
+
+    def finished(key: str):
+        job = next((j for j in queue.list() if j["id"] == key), None)
+        if not job or job["status"] in {"queued", "running", "cancelled", "missed"}:
+            raise HTTPException(409, "Choose a finished run")
+        return job
+
+    @app.get("/api/jobs/{key}/inspection")
+    def inspect_job(
+        key: str, page: int = Query(default=0, ge=0, le=10_000), against: str | None = None
+    ):
+        job = finished(key)
+        folder, items = products(key)
+        ids = inspection.source_ids(folder)
+        peers = []
+        for candidate in queue.list():
+            other = candidate["id"]
+            if (
+                not ids
+                or other == key
+                or candidate["status"] in {"queued", "running", "cancelled", "missed"}
+                or (candidate["kind"] != "decode" and job["kind"] != "decode")
+            ):
+                continue
+            path = cfg.paths.outputs / other
+            if path.is_symlink() or path.resolve().parent != cfg.paths.outputs.resolve():
+                continue
+            if ids.intersection(inspection.source_ids(path)):
+                peers.append(
+                    {
+                        "id": other,
+                        "pipeline": candidate["work"].pipeline,
+                        "status": candidate["status"],
+                        "start": candidate["work"].start,
+                    }
+                )
+        if against is not None and not any(p["id"] == against for p in peers):
+            raise HTTPException(409, "These runs lack a common recording fingerprint")
+        return {
+            **inspection.sheet(folder, items, page),
+            "id": key,
+            "pipeline": job["work"].pipeline,
+            "status": job["status"],
+            "peers": peers,
+        }
+
+    def selected(key: str, choice: inspection.Selection):
+        finished(key)
+        folder, items = products(key)
+        image = next((i for i in inspection.images(items) if i["name"] == choice.name), None)
+        if not image:
+            raise HTTPException(404, "Unknown image")
+        return inspection.preview(folder, image, tuple(choice.mask))
+
+    @app.post("/api/jobs/{key}/thumbnail")
+    def masked(key: str, choice: inspection.Selection):
+        return selected(key, choice)
+
+    @app.post("/api/jobs/{key}/vision")
+    def vision(key: str, approval: inspection.Approval):
+        thumb = selected(key, approval)
+        try:
+            return {"name": thumb["name"], "findings": inspection.review(thumb, approval)}
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from exc
 
     @app.get("/api/jobs/{key}/file")
     def download(key: str, name: str):

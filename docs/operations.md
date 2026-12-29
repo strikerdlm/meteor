@@ -79,3 +79,17 @@ The [example unit](../systemd/meteor-auto.service) runs automatic reception, whi
 | Frames but no images | Inspect logs, frequency, symbol rate and VCDU diagnostics. Try reprocessing the saved CADU with the correct decoder. |
 | Blank globe | Enable WebGL 2. Timing, scheduling and the pass table remain available without it. |
 | JSON landing page | Build the frontend before building the wheel or restart the source server after `npm --prefix frontend run build`. |
+
+## Inspect a decode
+
+Open a finished job in **Recordings**. The console shows up to eight products per page, the final 12 SatDump lines (bounded to 4 KiB), original dimensions and any available frame counters by virtual channel. A frames-only run has no image diagnosis. Counter changes cannot establish bit error rate or identify a faulty component.
+
+Use **Zoom** to inspect the outlined region and open the original product for a full-resolution check. Local triage uses the grayscale preview. A standard deviation below 3 on a 0–255 scale flags a nearly uniform image or third. At least 80% of pixels at 0–2 or 253–255 triggers a clipping check, and three row-mean jumps above 40 in one third trigger a band check. Natural scenes can meet these thresholds. Keep the decoder result separate from your assessment. The local preview reads the first frame of PNG, JPEG, TIFF or WebP files up to 64 MiB and 32 megapixels. Larger or unreadable files remain available for download.
+
+For another decode, keep the original folder and choose **Decode file**. New runs record SHA-256 fingerprints of the input recording or a captured stream in their own output directory. **Same recording** only lists completed comparisons with a shared fingerprint among the last 100 finished jobs. Old results without fingerprints still display locally. Keep originals and fingerprints together. A matching timestamp or filename is insufficient.
+
+Record an **Operator review** for each relevant image. **Export review** saves the current run's decisions, reviewed file names, preview hashes, flags, optional findings and frame evidence locally. It omits pixels and log text. Treat the file names as private. Export before closing the dialog or switching to a different comparison. No verdict changes the queue or starts a decoder.
+
+### Optional image review
+
+Set `OPENAI_API_KEY` in the station server environment only. Keep the console on loopback. Choose **Prepare vision review** for one thumbnail. A fresh RGB PNG contains no EXIF, file name, station metadata or decoder text. Inspect visible pixels for burned-in labels and identifiable locations. Select tiles to conceal them. Verify the exact image, check the authorization box, then choose **Send thumbnail**. Editing the mask clears approval. The server recomputes the preview hash and rejects changed pixels. Only the approved thumbnail and fixed instructions go to the OpenAI Responses API with storage disabled. Each submission may incur charges. The application validates the closed defect and region vocabulary, maps the result to the local file and ignores refusals and incomplete responses. Local checks, downloads and comparisons work without credentials or network access.
