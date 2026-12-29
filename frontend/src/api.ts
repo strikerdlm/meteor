@@ -105,12 +105,15 @@ export async function api<T>(
   path: string,
   body?: unknown,
   method = body === undefined ? "GET" : "POST",
+  signal?: AbortSignal,
 ): Promise<T> {
   const result = await fetch("/api/" + path, {
     method,
     headers: { "X-Meteor": "1", "Content-Type": "application/json" },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(35000),
+    signal: signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(35000)])
+      : AbortSignal.timeout(35000),
   });
   if (!result.ok) {
     const problem = await result.json().catch(() => null);

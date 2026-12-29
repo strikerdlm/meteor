@@ -134,3 +134,17 @@ test("filters, settings and responsive layout", async ({ page }) => {
   await button("Apply filters").click();
   await expect(page.locator("h1")).toHaveText("No passes");
 });
+
+test("invalid browser plan falls back to station defaults", async ({
+  page,
+}) => {
+  await page.addInitScript(() =>
+    localStorage.setItem(
+      "meteor:v1",
+      JSON.stringify({ zone: "UTC", plan: { lookahead: 12 } }),
+    ),
+  );
+  await page.goto("/");
+  await expect(page.locator(".pass-row")).toHaveCount(5);
+  await expect(page.locator("h1")).toHaveText("METEOR-M 2-3");
+});
