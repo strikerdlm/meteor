@@ -1,4 +1,11 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { CalendarPlus, ChevronDown, RadioTower, Settings } from "lucide-react";
 import {
   api,
@@ -49,6 +56,36 @@ function Countdown({ now, pass }: { now: number; pass: Pass }) {
   return <div className="countdown">{seconds ? "T− " + value : "In view"}</div>;
 }
 
+function readPreferences() {
+  try {
+    const stored = JSON.parse(localStorage.getItem("meteor:v1") ?? "null");
+    if (!stored || typeof stored.zone !== "string") return null;
+    new Intl.DateTimeFormat("en", { timeZone: stored.zone });
+    const plan: Plan = stored.plan;
+    const site = plan?.qth;
+    const within = (n: number, min: number, max: number) =>
+      Number.isFinite(n) && n >= min && n <= max;
+    if (
+      !site ||
+      typeof site.name !== "string" ||
+      !site.name.trim() ||
+      site.name.length > 40 ||
+      !within(site.lat, -90, 90) ||
+      !within(site.lon, -180, 180) ||
+      !within(site.alt, -500, 10000) ||
+      !Number.isInteger(plan.lookahead) ||
+      !within(plan.lookahead, 1, 168) ||
+      !within(plan.min_elev, 0, 90) ||
+      !within(plan.horizon, 0, 45) ||
+      !["lrpt", "hrpt", "all"].includes(plan.band)
+    )
+      return null;
+    return { plan, zone: stored.zone as string };
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const [station, setStation] = useState<Station>();
   const [plan, setPlan] = useState<Plan>();
@@ -72,33 +109,44 @@ export default function App() {
     setTab(newTab);
     window.scrollTo(0, 0);
   };
-  const updateJobs = useCallback(
-    () =>
-      api<Job[]>("jobs")
-        .then((rows) => {
-          setJobs(rows);
-          setJobError("");
-        })
-        .catch((e) => setJobError(message(e))),
-    [],
-  );
+  const [storageWarning, setStorageWarning] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const jobsRequest = useRef<AbortController | null>(null);
+  const updateJobs = useCallback(async () => {
+    jobsRequest.current?.abort();
+    const request = new AbortController();
+    jobsRequest.current = request;
+    try {
+      const rows = await api<Job[]>("jobs", undefined, "GET", request.signal);
+      if (!request.signal.aborted) {
+        setJobs(rows);
+        setJobError("");
+      }
+    } catch (error) {
+      if (!request.signal.aborted) setJobError(message(error));
+    } finally {
+      if (jobsRequest.current === request) jobsRequest.current = null;
+    }
+  }, []);
   useEffect(() => {
-    api<Station>("station")
+    const request = new AbortController();
+    api<Station>("station", undefined, "GET", request.signal)
       .then((s) => {
+        if (request.signal.aborted) return;
         setStation(s);
         setOffset(Date.parse(s.time) - Date.now());
         setError("");
-        let previous;
-        try {
-          previous = JSON.parse(localStorage.getItem("meteor:v1") ?? "null");
-          if (previous) date(s.time, previous.zone);
-        } catch {
-          previous = null;
-        }
+        const previous = readPreferences();
         setPlan(previous?.plan ?? s.plan);
         setZone(previous?.zone ?? s.timezone);
       })
-      .catch((e) => setError(message(e)));
+      .catch((e) => {
+        if (!request.signal.aborted) setError(message(e));
+      })
+      .finally(() => {
+        if (!request.signal.aborted) setRetrying(false);
+      });
+    return () => request.abort();
   }, [init]);
   useEffect(() => {
     const id = setInterval(() => tick(Date.now() + offset), 1000);
@@ -106,31 +154,44 @@ export default function App() {
   }, [offset]);
   useEffect(() => {
     updateJobs();
-    const id = setInterval(updateJobs, 5000);
-    return () => clearInterval(id);
+    const id = setInterval(() => {
+      if (!jobsRequest.current && !document.hidden) void updateJobs();
+    }, 5000);
+    const resume = () => {
+      if (!document.hidden && !jobsRequest.current) void updateJobs();
+    };
+    document.addEventListener("visibilitychange", resume);
+    return () => {
+      jobsRequest.current?.abort();
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", resume);
+    };
   }, [updateJobs]);
   useEffect(() => {
     if (!plan) return;
-    let active = true;
+    const request = new AbortController();
     const load = () => {
-      api<Forecast>("forecast", plan)
+      api<Forecast>("forecast", plan, "POST", request.signal)
         .then((f) => {
-          if (active) {
+          if (!request.signal.aborted) {
             setError("");
             setData(f);
           }
         })
         .catch((e) => {
-          if (active) {
+          if (!request.signal.aborted) {
             setError(message(e));
             setData(null);
           }
+        })
+        .finally(() => {
+          if (!request.signal.aborted) setRetrying(false);
         });
     };
     load();
     const id = setInterval(load, 240000);
     return () => {
-      active = false;
+      request.abort();
       clearInterval(id);
     };
   }, [plan, refresh]);
@@ -143,8 +204,9 @@ export default function App() {
     setZone(z);
     try {
       localStorage.setItem("meteor:v1", JSON.stringify({ plan: p, zone: z }));
+      setStorageWarning(false);
     } catch {
-      setError("Browser preferences could not be saved.");
+      setStorageWarning(true);
     }
     navigate("Overview");
   }
@@ -211,17 +273,28 @@ export default function App() {
         </div>
       </header>
       <main>
+        {storageWarning && (
+          <div className="warning" role="status">
+            Preferences apply to this tab only. Browser storage is unavailable.
+            <button onClick={() => setStorageWarning(false)}>Dismiss</button>
+          </div>
+        )}
         {failure && (
           <div role="alert" className="warning">
             {failure}{" "}
             <button
               onClick={() => {
+                setRetrying(true);
                 if (!station) reset((i) => i + 1);
-                else setRefresh((i) => i + 1);
-                updateJobs();
+                else if (error) setRefresh((i) => i + 1);
+                if (jobError)
+                  void updateJobs().finally(() => {
+                    if (!error) setRetrying(false);
+                  });
               }}
+              disabled={retrying}
             >
-              Retry
+              {retrying ? "Retrying…" : "Retry"}
             </button>
           </div>
         )}
